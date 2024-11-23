@@ -325,7 +325,7 @@ check_can_mknod (struct ovl_data *lo)
   int ret;
   char path[PATH_MAX];
 
-  if (getenv ("FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT"))
+  if (lo->no_lower || getenv ("FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT"))
     {
       can_mknod = false;
       return;
@@ -526,8 +526,11 @@ has_prefix (const char *str, const char *pref)
 }
 
 static bool
-can_access_xattr (const struct ovl_layer *l, const char *name)
+can_access_xattr (struct ovl_data *lo, const struct ovl_layer *l, const char *name)
 {
+  if (lo->no_lower)
+    return true;
+
   return ! (has_prefix (name, XATTR_PREFIX)
             || has_prefix (name, PRIVILEGED_XATTR_PREFIX)
             || has_prefix (name, UNPRIVILEGED_XATTR_PREFIX)
@@ -535,27 +538,27 @@ can_access_xattr (const struct ovl_layer *l, const char *name)
                 has_prefix (name, XATTR_SECURITY_PREFIX)));
 }
 
-static bool encoded_xattr_name (const struct ovl_layer *l, const char *name)
+static bool encoded_xattr_name (struct ovl_data *lo, const struct ovl_layer *l, const char *name)
 {
   return has_prefix (name, XATTR_CONTAINERS_OVERRIDE_PREFIX) &&
-         ! can_access_xattr (l, name + sizeof(XATTR_CONTAINERS_OVERRIDE_PREFIX) - 1);
+         ! can_access_xattr (lo, l, name + sizeof(XATTR_CONTAINERS_OVERRIDE_PREFIX) - 1);
 }
 
-static const char *decode_xattr_name (const struct ovl_layer *l, const char *name)
+static const char *decode_xattr_name (struct ovl_data *lo, const struct ovl_layer *l, const char *name)
 {
-  if (encoded_xattr_name (l, name))
+  if (encoded_xattr_name (lo, l, name))
     return name + sizeof(XATTR_CONTAINERS_OVERRIDE_PREFIX) - 1;
 
-  if (can_access_xattr (l, name))
+  if (can_access_xattr (lo, l, name))
     return name;
 
   return NULL;
 }
 
-static const char *encode_xattr_name (const struct ovl_layer *l, char *buf,
+static const char *encode_xattr_name (struct ovl_data *lo, const struct ovl_layer *l, char *buf,
                                       const char *name)
 {
-  if (can_access_xattr (l, name))
+  if (can_access_xattr (lo, l, name))
     return name;
 
   if (l->stat_override_mode != STAT_OVERRIDE_CONTAINERS ||
@@ -753,10 +756,15 @@ create_opq_whiteout:
 }
 
 static int
-is_directory_opaque (struct ovl_layer *l, const char *path)
+is_directory_opaque (struct ovl_data *lo, struct ovl_layer *l, const char *path)
 {
   char b[16];
   ssize_t s;
+
+  if (lo->no_lower) {
+    /* Every directory is opaque if there are no lower layers */
+    return 1;
+  }
 
   s = l->ds->getxattr (l, path, PRIVILEGED_OPAQUE_XATTR, b, sizeof (b));
   if (s < 0 && errno == ENODATA)
@@ -789,6 +797,12 @@ create_whiteout (struct ovl_data *lo, struct ovl_node *parent, const char *name,
   char whiteout_wh_path[PATH_MAX];
   cleanup_close int fd = -1;
   int ret;
+
+  if (lo->no_lower)
+    {
+      /* No need to create a whiteout if there are no lower layers */
+      return 0;
+    }
 
   if (! force_create)
     {
@@ -857,6 +871,12 @@ static int
 delete_whiteout (struct ovl_data *lo, int dirfd, struct ovl_node *parent, const char *name)
 {
   struct stat st;
+
+  if (lo->no_lower)
+    {
+      /* No need to delete whiteouts if there's no lower layer */
+      return 0;
+    }
 
   if (can_mknod)
     {
@@ -1148,7 +1168,7 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
       needs_whiteout = (node->last_layer != get_upper_layer (lo)) && (node->parent && node->parent->last_layer != get_upper_layer (lo));
       if (! needs_whiteout && node_dirp (node))
         {
-          ret = is_directory_opaque (get_upper_layer (lo), node->path);
+          ret = is_directory_opaque (lo, get_upper_layer (lo), node->path);
           if (ret < 0)
             return ret;
           if (ret)
@@ -1157,7 +1177,7 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
 
       // if the parent directory is opaque, there's no need to put a whiteout in it.
       if (node->parent != NULL)
-        needs_whiteout = needs_whiteout && (is_directory_opaque (get_upper_layer (lo), node->parent->path) < 1);
+        needs_whiteout = needs_whiteout && (is_directory_opaque (lo, get_upper_layer (lo), node->parent->path) < 1);
 
       if (needs_whiteout)
         {
@@ -1564,7 +1584,13 @@ make_ovl_node (struct ovl_data *lo, const char *path, struct ovl_layer *layer, c
             {
               int r;
 
-              r = it->ds->file_exists (it, whiteout_path);
+              if (!lo->no_lower)
+                r = it->ds->file_exists (it, whiteout_path);
+              else
+                {
+                  r = -1;
+                  errno = ENOENT;
+                }
               if (r < 0 && errno == EACCES)
                 break;
 
@@ -1749,7 +1775,13 @@ load_dir (struct ovl_data *lo, struct ovl_node *n, struct ovl_layer *layer, char
       if (n->last_layer == it)
         stop_lookup = true;
 
-      ret = it->ds->file_exists (it, parent_whiteout_path);
+      if (!lo->no_lower)
+        ret = it->ds->file_exists (it, parent_whiteout_path);
+      else
+        {
+          ret = -1;
+          errno = ENOENT;
+        }
       if (ret < 0 && errno != ENOENT && errno != ENOTDIR && errno != ENAMETOOLONG)
         return NULL;
 
@@ -1814,7 +1846,13 @@ load_dir (struct ovl_data *lo, struct ovl_node *n, struct ovl_layer *layer, char
 
           strconcat3 (node_path, PATH_MAX, n->path, "/", dent->d_name);
 
-          ret = it->ds->file_exists (it, whiteout_path);
+          if (!lo->no_lower)
+            ret = it->ds->file_exists (it, whiteout_path);
+          else
+            {
+              ret = -1;
+              errno = ENOENT;
+            }
           if (ret < 0 && errno == EACCES)
             continue;
           if (ret < 0 && errno != ENOENT && errno != ENOTDIR && errno != ENAMETOOLONG)
@@ -1838,7 +1876,9 @@ load_dir (struct ovl_data *lo, struct ovl_node *n, struct ovl_layer *layer, char
               const char *wh = NULL;
               bool dirp = dent->d_type == DT_DIR;
 
-              if ((dent->d_type != DT_CHR) && (dent->d_type != DT_UNKNOWN))
+              if (lo->no_lower)
+                wh = NULL;
+              else if ((dent->d_type != DT_CHR) && (dent->d_type != DT_UNKNOWN))
                 wh = get_whiteout_name (dent->d_name, NULL);
               else
                 {
@@ -1893,7 +1933,7 @@ load_dir (struct ovl_data *lo, struct ovl_node *n, struct ovl_layer *layer, char
             }
         }
 
-      ret = is_directory_opaque (it, path);
+      ret = is_directory_opaque (lo, it, path);
       if (ret < 0)
         {
           it->ds->closedir (dp);
@@ -2092,7 +2132,7 @@ do_lookup_file (struct ovl_data *lo, fuse_ino_t parent, const char *name)
       return pnode;
     }
 
-  if (has_prefix (name, ".wh."))
+  if (!lo->no_lower && has_prefix (name, ".wh."))
     {
       errno = EINVAL;
       return NULL;
@@ -2136,7 +2176,13 @@ do_lookup_file (struct ovl_data *lo, fuse_ino_t parent, const char *name)
 
                   strconcat3 (whpath, PATH_MAX, pnode->path, "/.wh.", name);
 
-                  ret = it->ds->file_exists (it, whpath);
+                  if (!lo->no_lower)
+                    ret = it->ds->file_exists (it, whpath);
+                  else
+                    {
+                      ret = -1;
+                      errno = ENOENT;
+                    }
                   if (ret < 0 && errno != ENOENT && errno != ENOTDIR && errno != ENAMETOOLONG)
                     return NULL;
                   if (ret == 0)
@@ -2165,14 +2211,23 @@ do_lookup_file (struct ovl_data *lo, fuse_ino_t parent, const char *name)
             }
 
           strconcat3 (whpath, PATH_MAX, pnode->path, "/.wh.", name);
-          ret = it->ds->file_exists (it, whpath);
+          if (!lo->no_lower)
+            ret = it->ds->file_exists (it, whpath);
+          else
+            {
+              ret = -1;
+              errno = ENOENT;
+            }
           if (ret < 0 && errno != ENOENT && errno != ENOTDIR && errno != ENAMETOOLONG)
             return NULL;
           if (ret == 0)
             node = make_whiteout_node (path, name);
           else
             {
-              wh_name = get_whiteout_name (name, &st);
+              if (!lo->no_lower)
+                wh_name = get_whiteout_name (name, &st);
+              else
+                wh_name = NULL;
               if (wh_name)
                 node = make_whiteout_node (path, wh_name);
               else
@@ -2186,7 +2241,7 @@ do_lookup_file (struct ovl_data *lo, fuse_ino_t parent, const char *name)
 
           if (st.st_mode & S_IFDIR)
             {
-              ret = is_directory_opaque (it, path);
+              ret = is_directory_opaque (lo, it, path);
               if (ret < 0)
                 {
                   node_free (node);
@@ -2369,6 +2424,9 @@ static int
 create_missing_whiteouts (struct ovl_data *lo, struct ovl_node *node, const char *from)
 {
   struct ovl_layer *l;
+
+  if (lo->no_lower)
+    return 0;
 
   if (! node_dirp (node))
     return 0;
@@ -2626,7 +2684,7 @@ inherit_acl (struct ovl_data *lo, struct ovl_node *parent, int targetfd, const c
 
 /* in-place filter xattrs that cannot be accessed.  */
 static ssize_t
-filter_xattrs_list (struct ovl_layer *l, char *buf, ssize_t len)
+filter_xattrs_list (struct ovl_data *lo, struct ovl_layer *l, char *buf, ssize_t len)
 {
   ssize_t ret = 0;
   char *it;
@@ -2642,7 +2700,7 @@ filter_xattrs_list (struct ovl_layer *l, char *buf, ssize_t len)
 
       it_len = strlen (it) + 1;
 
-      if (can_access_xattr (l, it))
+      if (can_access_xattr (lo, l, it))
         {
           it += it_len;
           ret += it_len;
@@ -2651,7 +2709,7 @@ filter_xattrs_list (struct ovl_layer *l, char *buf, ssize_t len)
         {
           char *next = it;
 
-          next += encoded_xattr_name (l, it) ?
+          next += encoded_xattr_name (lo, l, it) ?
                   sizeof(XATTR_CONTAINERS_OVERRIDE_PREFIX) - 1 : it_len;
 
           memmove (it, next, buf + len - next);
@@ -2712,7 +2770,7 @@ ovl_listxattr (fuse_req_t req, fuse_ino_t ino, size_t size)
       return;
     }
 
-  len = filter_xattrs_list (node->layer, buf, ret);
+  len = filter_xattrs_list (lo, node->layer, buf, ret);
 
   if (size == 0)
     fuse_reply_xattr (req, len);
@@ -2747,7 +2805,7 @@ ovl_getxattr (fuse_req_t req, fuse_ino_t ino, const char *name, size_t size)
       return;
     }
 
-  name = encode_xattr_name (node->layer, name_buf, name);
+  name = encode_xattr_name (lo, node->layer, name_buf, name);
   if (!name)
     {
       fuse_reply_err (req, ENODATA);
@@ -2805,7 +2863,7 @@ ovl_access (fuse_req_t req, fuse_ino_t ino, int mask)
 }
 
 static int
-copy_xattr (const struct ovl_layer *sl, int sfd,
+copy_xattr (struct ovl_data *lo, const struct ovl_layer *sl, int sfd,
             const struct ovl_layer *dl, int dfd, char *buf, size_t buf_size)
 {
   ssize_t xattr_len;
@@ -2817,7 +2875,7 @@ copy_xattr (const struct ovl_layer *sl, int sfd,
       for (it = buf; it - buf < xattr_len; it += strlen (it) + 1)
         {
           cleanup_free char *v = NULL;
-          const char *decoded_name = decode_xattr_name (sl, it);
+          const char *decoded_name = decode_xattr_name (lo, sl, it);
           const char *encoded_name;
           char buf[XATTR_NAME_MAX + 1];
           ssize_t s;
@@ -2825,7 +2883,7 @@ copy_xattr (const struct ovl_layer *sl, int sfd,
           if (! decoded_name)
             continue;
 
-          encoded_name = encode_xattr_name (dl, buf, decoded_name);
+          encoded_name = encode_xattr_name (lo, dl, buf, decoded_name);
           if (! encoded_name)
             continue;
 
@@ -2978,12 +3036,12 @@ create_directory (struct ovl_data *lo, int dirfd, const char *name, const struct
           goto out;
         }
 
-      ret = copy_xattr (sl, xattr_sfd, get_upper_layer (lo), dfd, buf, buf_size);
+      ret = copy_xattr (lo, sl, xattr_sfd, get_upper_layer (lo), dfd, buf, buf_size);
       if (ret < 0)
         goto out;
     }
 
-  if (set_opaque)
+  if (set_opaque && !lo->no_lower)
     {
       ret = set_fd_opaque (dfd);
       if (ret < 0)
@@ -3250,7 +3308,7 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
   if (ret < 0)
     goto exit;
 
-  ret = copy_xattr (node->layer, sfd, get_upper_layer (lo), dfd, buf, buf_size);
+  ret = copy_xattr (lo, node->layer, sfd, get_upper_layer (lo), dfd, buf, buf_size);
   if (ret < 0)
     goto exit;
 
@@ -3263,7 +3321,7 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
   if (ret < 0)
     goto exit;
 
-  if (node->parent)
+  if (node->parent && !lo->no_lower)
     {
       char whpath[PATH_MAX];
 
@@ -3557,7 +3615,7 @@ ovl_setxattr (fuse_req_t req, fuse_ino_t ino, const char *name,
       return;
     }
 
-    name = encode_xattr_name (node->layer, name_buf, name);
+    name = encode_xattr_name (lo, node->layer, name_buf, name);
     if (!name)
       {
         fuse_reply_err (req, EPERM);
@@ -3625,7 +3683,7 @@ ovl_removexattr (fuse_req_t req, fuse_ino_t ino, const char *name)
       return;
     }
 
-    name = encode_xattr_name (node->layer, name_buf, name);
+    name = encode_xattr_name (lo, node->layer, name_buf, name);
     if (!name)
       {
         fuse_reply_err (req, EPERM);
@@ -3722,7 +3780,7 @@ ovl_do_open (fuse_req_t req, fuse_ino_t parent, const char *name, int flags, mod
         flags &= ~O_APPEND;
     }
 
-  if (name && has_prefix (name, ".wh."))
+  if (!lo->no_lower && name && has_prefix (name, ".wh."))
     {
       errno = EINVAL;
       return -1;
@@ -5732,6 +5790,7 @@ main (int argc, char *argv[])
     .timeout_str = NULL,
     .writeback = 1,
     .volatile_mode = 0,
+    .no_lower = 0,
   };
   struct fuse_loop_config fuse_conf = {
     .clone_fd = 1,
@@ -5827,10 +5886,13 @@ main (int argc, char *argv[])
 
   lo.plugins_ctx = load_plugins (lo.plugins);
 
+  if (lo.lowerdir == NULL && lo.upperdir == NULL)
+    error (EXIT_FAILURE, 0, "at least one of lowerdir= or upperdir= must be specified");
+
   layers = read_dirs (&lo, lo.lowerdir, true, NULL);
   if (layers == NULL)
     {
-      error (EXIT_FAILURE, errno, "cannot read lower dirs");
+      lo.no_lower = 1;
     }
 
   if (lo.upperdir != NULL)

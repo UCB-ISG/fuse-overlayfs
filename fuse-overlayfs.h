@@ -106,6 +106,8 @@ struct ovl_data
   int squash_to_gid;
   int static_nlink;
 
+  int no_lower;
+
   int volatile_mode;
 
   /* current uid/gid*/
