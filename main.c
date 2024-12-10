@@ -2098,8 +2098,14 @@ do_lookup_file (struct ovl_data *lo, fuse_ino_t parent, const char *name)
       return NULL;
     }
 
-  node_set_name (&key, (char *) name);
-  node = hash_lookup (pnode->children, &key);
+  if (pnode->children != NULL)
+    {
+      node_set_name (&key, (char *) name);
+      node = hash_lookup (pnode->children, &key);
+    }
+  else
+    node = NULL;
+
   if (node == NULL && ! pnode->loaded)
     {
       int ret;
