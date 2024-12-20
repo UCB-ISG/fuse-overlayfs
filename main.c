@@ -5852,7 +5852,6 @@ main (int argc, char *argv[])
     }
 
   set_limits ();
-  check_can_mknod (&lo);
   check_writeable_proc ();
 
   if (lo.volatile_mode)
@@ -6022,6 +6021,8 @@ main (int argc, char *argv[])
         error (EXIT_FAILURE, errno, "dup workdir file descriptor");
       empty_dirfd (dfd);
     }
+
+  check_can_mknod (&lo);
 
   umask (0);
   disable_locking = ! lo.threaded;
