@@ -3185,7 +3185,7 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
   char wd_tmp_file_name[32];
   static bool support_reflinks = true;
   bool data_copied = false;
-  mode_t mode;
+  mode_t mode, backing_file_mode;
 
   sprintf (wd_tmp_file_name, "%lu", get_next_wd_counter ());
 
@@ -3200,11 +3200,11 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
         return ret;
     }
 
-  mode = st.st_mode;
+  backing_file_mode = mode = st.st_mode;
   if (lo->xattr_permissions)
-    mode |= 0755;
+    backing_file_mode |= 0755;
   if (lo->euid > 0)
-    mode |= 0200;
+    backing_file_mode |= 0200;
 
   if ((mode & S_IFMT) == S_IFDIR)
     {
@@ -3246,7 +3246,7 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
   if (sfd < 0)
     goto exit;
 
-  ret = dfd = TEMP_FAILURE_RETRY (safe_openat (lo->workdir_fd, wd_tmp_file_name, O_CREAT | O_WRONLY, mode));
+  ret = dfd = TEMP_FAILURE_RETRY (safe_openat (lo->workdir_fd, wd_tmp_file_name, O_CREAT | O_WRONLY, backing_file_mode));
   if (dfd < 0)
     goto exit;
 
