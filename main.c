@@ -4184,7 +4184,7 @@ ovl_setattr (fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set, stru
         {
           struct stat st;
 
-          ret = fstatat (dirfd, node->path, &st, AT_SYMLINK_NOFOLLOW);
+          ret = do_stat (node, -1, NULL, &st);
           if (ret < 0)
             {
               fuse_reply_err (req, errno);
